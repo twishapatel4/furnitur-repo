@@ -1,0 +1,6 @@
+sample data/
+catalog_data/
+.git/
+.venv/
+__pycache__/
+*.pdf
