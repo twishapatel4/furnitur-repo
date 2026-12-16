@@ -3,10 +3,12 @@
 import hashlib
 import io
 import os
+import re
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -19,6 +21,16 @@ from .flags import gemini_enabled
 from .vision import VisionError, describe_image
 
 app = FastAPI(title="Furniture Finder Demo", version="0.1.0")
+# Tunnels/proxies are bandwidth-limited: compress JSON/HTML and let browsers cache images.
+app.add_middleware(GZipMiddleware, minimum_size=500)
+
+
+@app.middleware("http")
+async def cache_images(request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith(("/thumb/", "/catalog_data/", "/catalog_images/")):
+        response.headers["Cache-Control"] = "public, max-age=86400"
+    return response
 WEB_DIR = Path(__file__).parent / "web"
 CATALOG_IMAGES = Path(os.getenv("CATALOG_IMAGE_DIR", "catalog_images"))
 CATALOG_DATA = Path(os.getenv("CATALOG_DATA_DIR", "catalog_data"))
@@ -36,6 +48,39 @@ async def preload_models():
         await run_in_threadpool(ENCODER._load)
     except Exception as exc:  # the app can still start; search will report the error
         print(f"Encoder preload failed: {exc}", flush=True)
+
+
+_SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
+THUMB_EDGE = int(os.getenv("THUMB_EDGE", "480"))
+
+
+@app.get("/thumb/{catalog_id}/{name}", include_in_schema=False)
+def thumbnail(catalog_id: str, name: str):
+    """Small cached JPEG of a catalogue image (originals are ~200 KB each)."""
+    if not (_SAFE.match(catalog_id) and _SAFE.match(name)):
+        raise HTTPException(404)
+    source = CATALOG_DATA / catalog_id / name
+    if not source.is_file():
+        raise HTTPException(404)
+    target = CATALOG_DATA / "_thumbs" / catalog_id / name
+    if not target.exists():
+        from PIL import Image
+        target.parent.mkdir(parents=True, exist_ok=True)
+        image = Image.open(source).convert("RGB")
+        image.thumbnail((THUMB_EDGE, THUMB_EDGE))
+        temp = target.with_suffix(".tmp")
+        image.save(temp, format="JPEG", quality=78, optimize=True)
+        temp.replace(target)
+    return FileResponse(target, media_type="image/jpeg")
+
+
+def _thumb_url(url: str | None) -> str | None:
+    prefix = "/catalog_data/"
+    return "/thumb/" + url[len(prefix):] if url and url.startswith(prefix) and url.count("/") == 3 else url
+
+
+def _with_thumbs(rows: list[dict]) -> list[dict]:
+    return [{**row, "full_image_url": row.get("image_url"), "image_url": _thumb_url(row.get("image_url"))} for row in rows]
 
 
 @app.get("/", include_in_schema=False)
@@ -76,11 +121,11 @@ async def _understand(image_data: bytes) -> dict | None:
 
 def _page(result: dict, limit: int, offset: int) -> dict:
     items = result["items"]
-    page = items[offset:offset + limit]
+    page = _with_thumbs(items[offset:offset + limit])
     out = {"items": page, "total": len(items), "offset": offset, "has_more": offset + len(page) < len(items)}
     if offset == 0:  # understanding and suggestions belong to the first page only
         out["understanding"] = result.get("understanding")
-        out["suggestions"] = result.get("suggestions", [])
+        out["suggestions"] = [{**g, "items": _with_thumbs(g["items"])} for g in result.get("suggestions", [])]
     return out
 
 
