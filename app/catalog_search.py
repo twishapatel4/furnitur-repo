@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 
-from .graph import GraphStore
+from .qdrant_graph import make_graph
 from .query_attrs import STYLE_EQUIVALENTS
 from .search import ENCODER, ParsedQuery
 from .vector_store import CatalogVectorStore
@@ -144,7 +144,7 @@ class CatalogSearch:
 
     @property
     def graph(self):
-        self._graph = self._graph or GraphStore()
+        self._graph = self._graph or make_graph()
         return self._graph
 
     def strict_mode(self) -> bool:

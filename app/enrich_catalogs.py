@@ -18,7 +18,7 @@ from pathlib import Path
 from PIL import Image
 
 from .flags import gemini_enabled
-from .graph import GraphStore
+from .qdrant_graph import make_graph
 from .vision import VisionError, describe_image
 
 
@@ -34,7 +34,7 @@ async def main_async(args):
     if not args.relink and os.getenv("VISION_PROVIDER", "gemini").lower() == "gemini" and not gemini_enabled():
         raise SystemExit("Gemini is disabled. Set GEMINI_ENABLED=true (or VISION_PROVIDER=ollama) to describe images.")
     root = Path(os.getenv("CATALOG_DATA_DIR", "catalog_data"))
-    graph = GraphStore()
+    graph = make_graph()
     try:
         graph.ensure_scene_schema()
         if args.relink:
@@ -43,8 +43,11 @@ async def main_async(args):
             print(json.dumps(graph.relation_stats(), indent=1), flush=True)
             return
         if args.retry_failed:
-            with graph.driver.session() as session:
-                session.run("MATCH (n) WHERE n.vision_failed=true REMOVE n.vision_failed").consume()
+            if hasattr(graph, "driver"):
+                with graph.driver.session() as session:
+                    session.run("MATCH (n) WHERE n.vision_failed=true REMOVE n.vision_failed").consume()
+            else:
+                graph.clear_vision_failed()
         todo = graph.undescribed_owners(args.limit)
         print(f"{len(todo)} images to describe", flush=True)
         semaphore = asyncio.Semaphore(args.concurrency)
